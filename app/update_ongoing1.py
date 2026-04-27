@@ -8,7 +8,7 @@ import plotly.express as px
 from sklearn.metrics import mean_absolute_error, r2_score, mean_squared_error
 
 # Paths
-BASE_DIR        = Path(r"L:\E21\SEM07\Data Analytics\Project 02\UI for Wind Model\Future_Trains")
+BASE_DIR        = Path(__file__).parent / "future_trains"
 MODEL_PATH      = BASE_DIR / "tcn_model.onnx"
 X_SCALER_PATH   = BASE_DIR / "x_scaler.json"
 Y_SCALER_PATH   = BASE_DIR / "y_scaler.json"

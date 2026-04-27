@@ -8,14 +8,55 @@ import plotly.express as px
 from sklearn.metrics import mean_absolute_error, r2_score, mean_squared_error
 
 # Paths
-BASE_DIR      = Path(r"L:\E21\SEM07\Data Analytics\Project 02\UI for Wind Model")
+BASE_DIR      = Path(__file__).parent / "future_trains"
 MODEL_PATH    = BASE_DIR / "tcn_model.onnx"
 X_SCALER_PATH = BASE_DIR / "x_scaler.json"
 Y_SCALER_PATH = BASE_DIR / "y_scaler.json"
 
+# --- REQUIRED GLOBAL DEFINITIONS ---
+# This dictionary must be defined for the imputation logic to work
+FEATURE_CATEGORY = {
+    "ANNUAL_AND_DAILY": [
+        "temperature_2m",
+        "relativehumidity_2m",
+        "dewpoint_2m",
+    ],
+    "DAILY_AND_WEEKLY": [
+        "windspeed_10m",
+        "windspeed_100m",
+        "winddirection_10m",
+        "winddirection_100m",
+        "windgusts_10m",
+    ]
+}
+
+# Global variable to store imputation templates
+IMPUTATION_TEMPLATES = {}
+# Paths to the template files (MUST match the names saved in your training script)
+TEMPLATE_PATHS = {
+    # ANNUAL_AND_DAILY (Hour, Month)
+    "temperature_2m":       BASE_DIR / "temperature_2m_template.json",
+    "relativehumidity_2m":  BASE_DIR / "relativehumidity_2m_template.json",
+    "dewpoint_2m":          BASE_DIR / "dewpoint_2m_template.json",
+    # DAILY_AND_WEEKLY (Hour, DayOfWeek)
+    "windspeed_10m":        BASE_DIR / "windspeed_10m_template.json",
+    "windspeed_100m":       BASE_DIR / "windspeed_100m_template.json",
+    "winddirection_10m":    BASE_DIR / "winddirection_10m_template.json",
+    "winddirection_100m":   BASE_DIR / "winddirection_100m_template.json",
+    "windgusts_10m":        BASE_DIR / "windgusts_10m_template.json",
+}
+
+try:
+    for feature, path in TEMPLATE_PATHS.items():
+        with open(path, "r", encoding="utf-8") as f:
+            IMPUTATION_TEMPLATES[feature] = json.load(f)
+    print("SUCCESS: All seasonal templates loaded.")
+except Exception as e:
+    raise SystemExit(f"FATAL: Failed to load one or more templates: {e}")
+
 DATETIME = "Time"
-TARGET   = "Power"
-LAGCOL   = "POWERLAG"
+TARGET = "Power"
+LAGCOL = "POWERLAG"
 
 # Inputs 
 FEATURES = [
@@ -28,20 +69,22 @@ FEATURES = [
     "winddirection_100m",
     "windgusts_10m",
     "POWERLAG",
+    "hour",
+    "sin_day",
+    "cos_day",
 ]
 
-SEQ_LEN = 24  # hours of history the TCN sees
+SEQ_LEN = 24 
 
 # Load model + scalers
-
 def load_scaler_json(p: Path):
     d = json.load(open(p, "r", encoding="utf-8"))
-    mean  = np.array(d["mean"],  dtype=np.float32)
+    mean = np.array(d["mean"], dtype=np.float32)
     scale = np.array(d["scale"], dtype=np.float32)
     return mean, scale
 
 try:
-    sess  = ort.InferenceSession(str(MODEL_PATH), providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(str(MODEL_PATH), providers=["CPUExecutionProvider"])
     INAME = sess.get_inputs()[0].name
     ONAME = sess.get_outputs()[0].name
 except Exception as e:
@@ -53,7 +96,7 @@ try:
 except Exception as e:
     raise SystemExit(f"FATAL: Failed to load scalers: {e}")
 
-X_DIM   = len(X_MEAN)
+X_DIM = len(X_MEAN)
 MODEL_D = sess.get_inputs()[0].shape[-1]
 if MODEL_D != X_DIM:
     raise SystemExit(f"Model input size ({MODEL_D}) != X scaler size ({X_DIM}). "
@@ -64,30 +107,93 @@ def x_transform(X: np.ndarray) -> np.ndarray:
     return (X - X_MEAN) / X_SCALE
 
 def y_inverse(y_scaled: np.ndarray) -> np.ndarray:
-    return y_scaled * Y_MEAN.__class__(1) * 0 + (y_scaled * Y_SCALE + Y_MEAN)  # keep shape
-   
+    return y_scaled * Y_MEAN.__class__(1) * 0 + (y_scaled * Y_SCALE + Y_MEAN) 
+
 # Data prep
 
 def clean_and_prepare(df: pd.DataFrame) -> pd.DataFrame:
+    # 1. Clean column names
     df.columns = df.columns.astype(str).str.strip()
+
+    # Convert to DatetimeIndex
     if DATETIME not in df.columns:
         raise ValueError(f"Missing datetime column '{DATETIME}'. Found: {list(df.columns)}")
 
+    # Convert the column to datetime objects
     df[DATETIME] = pd.to_datetime(df[DATETIME], errors="coerce")
+
+    # Drop NaT rows, sort, and SET THE DATETIME AS THE INDEX
+    # This line is critical for the rest of the function
     df = df.dropna(subset=[DATETIME]).sort_values(DATETIME).set_index(DATETIME)
 
-    if LAGCOL not in df.columns:
-        if TARGET not in df.columns:
-            raise ValueError(f"Missing '{LAGCOL}' and cannot create it: '{TARGET}' not found.")
-        df[LAGCOL] = pd.to_numeric(df[TARGET], errors="coerce").shift(1)
+    if not isinstance(df.index, pd.DatetimeIndex):
+         # This should never happen if the previous step succeeded and data was valid
+         # If it happens, the data in the 'Time' column must be highly corrupt or all missing.
+         raise TypeError("FATAL: DataFrame index could not be converted to DatetimeIndex after cleaning. Check your 'Time' column data quality and format.")
 
-    missing = [c for c in FEATURES if c not in df.columns]
-    if missing:
-        raise ValueError(f"Missing required columns: {missing}. Found: {list(df.columns)}")
+    # Create Time and Seasonal features (Required for model input)
+    # Hour of day (used for model and imputation lookup)
+    df["hour"] = df.index.hour.astype(float)
 
-    for col in FEATURES + [TARGET]:
+    # Day of year (for sin/cos calculation)
+    day_of_year = df.index.dayofyear.astype(float)
+
+    # Encode seasonal cycle with sine/cosine
+    df["sin_day"] = np.sin(2 * np.pi * day_of_year / 365.25)
+    df["cos_day"] = np.cos(2 * np.pi * day_of_year / 365.25)
+
+    # Coerce base features and target to numeric
+    base_features = [c for c in FEATURES if c not in ["POWERLAG", "hour", "sin_day", "cos_day"]]
+    for col in base_features + [TARGET]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
+    # Template-Based Imputation 
+    # Temporary columns for LOOKUP keys (These are now safe to create)
+    df["month"] = df.index.month
+    df["day_of_week"] = df.index.dayofweek
+
+    for feature in base_features:
+        if feature not in IMPUTATION_TEMPLATES:
+            continue 
+
+        nan_mask = df[feature].isna()
+        if not nan_mask.any():
+            continue
+
+        # Use the global FEATURE_CATEGORY to determine which keys to use
+        template_type = 'ANNUAL_AND_DAILY' if feature in FEATURE_CATEGORY["ANNUAL_AND_DAILY"] else 'DAILY_AND_WEEKLY'
+
+        # Prepare lookup keys based on template type
+        if template_type == 'ANNUAL_AND_DAILY': # Uses (hour, month)
+            lookup_cols = ['hour', 'month']
+        else: # Uses (hour, day_of_week)
+            lookup_cols = ['hour', 'day_of_week']
+        lookup_df = df.loc[nan_mask, lookup_cols]
+
+        # Fallback value
+        fallback_value = np.median(list(IMPUTATION_TEMPLATES[feature].values()))
+
+        # Function to find the template value for a missing row
+        def get_impute_value(row):
+            # Key format: '(hour, month)' or '(hour, day_of_week)'
+            key = str(tuple(row.values.astype(int)))
+            return IMPUTATION_TEMPLATES[feature].get(key, fallback_value)
+        imputed_values = lookup_df.apply(get_impute_value, axis=1)
+        df.loc[nan_mask, feature] = imputed_values
+
+    # Drop the temporary columns used for lookup
+    df = df.drop(columns=['month', 'day_of_week'])
+
+    # Final Data Cleaning and Lag Creation
+    # Drop rows where target Power is missing
+    df = df.dropna(subset=[TARGET])
+
+    # Create / clean POWERLAG
+    df[LAGCOL] = df[TARGET].shift(1)
+
+    # Drop the first row (lag is NaN there) and any weird leftovers
+    df = df.dropna(subset=[LAGCOL])
+    # Final safety check
     df = df.dropna(subset=FEATURES + [TARGET])
     return df
 
@@ -159,24 +265,32 @@ CSS = """
   }
   @keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
 
-  /* Manual form grid */
-  .grid-row {
-    display: grid;
-    /* Forces 5 columns, each taking an equal fraction of space */
-    grid-template-columns: repeat(5, 1fr);
-    gap: 10px;
+/* Manual form grid */
+  .feature-grid {
+    display: flex; /* Use flexbox to handle the row of items */
+    flex-wrap: wrap; /* Allow items to wrap to the next row */
+    gap: 10px; /* Spacing between items */
+    margin-top: 10px;
 }
-
-.grid-row-4 {
-    display: grid;
-    /* Forces 4 columns */
-    grid-template-columns: repeat(4, 1fr);
-    gap: 10px;
-}
-  .grid label{font-size:.85em; color:#333}
-  .grid input{width:100%; padding:8px 10px; border:1px solid #ccd6dd; border-radius:8px; outline:none}
-  .grid input:focus{border-color:#18a488; box-shadow:0 0 0 3px rgba(24,164,136,.15)}
+  .feature-grid > div {
+    /* Each feature container (label + input) should take 1/5th of the space, 
+     * but never less than what it needs for the 100px input. */
+    flex: 1 1 150px; /* Allows up to 5 items per row, shrinking if needed */
+    min-width: 110px; /* Ensures space for the input box and label */
+  }
+  .feature-grid label{font-size:.85em; color:#333; display: block; margin-bottom: 4px;}
+  /* MODIFIED: Set a max-width for the input boxes to enforce narrow columns */
+  .feature-grid input{
+    width: 100%; 
+    max-width: 100px; /* Enforced narrow width */
+    padding:8px 10px; 
+    border:1px solid #ccd6dd; 
+    border-radius:8px; 
+    outline:none
+  }
+  .feature-grid input:focus{border-color:#18a488; box-shadow:0 0 0 3px rgba(24,164,136,.15)}
 </style>
+
 """
 
 PAGE = """<!doctype html><html><head>
@@ -225,42 +339,65 @@ PAGE = """<!doctype html><html><head>
     </div>
 
     <!-- Manual Feature Entry Card -->
-    <div class="card" style="flex: 1 1 100%;">
-      <h3>Manual Feature Entry (One-step Forecast)</h3>
-      <p class="muted">Uses the last """ + str(SEQ_LEN-1) + """ rows from your last CSV upload as history.<br>
-      Enter the <b>current</b> features.</p>
+<div class="card" style="flex: 1 1 100%;">
+      <h3>Manual Feature Entry (One-step Forecast)</h3>
+      <p class="muted">Enter the <b>current</b> features.</p>
 
-      <form hx-post="/predict_one" hx-target="#manual-results" hx-swap="innerHTML">
-        <div class="grid-row">
-            {% for f in features[:5] %}
-                <div>
-                    <label for="{{ f }}">{{ f }}</label>
-                    <input type="number" step="any" name="{{ f }}" id="{{ f }}" required>
-                </div>
-            {% endfor %}
-        </div>
-
-        <div class="grid-row" style="grid-template-columns: repeat(4, 1fr); margin-top: 10px;">
-            {% for f in features[5:] %}
-                <div>
-                    <label for="{{ f }}">{{ f }}</label>
-                    <input type="number" step="any" name="{{ f }}" id="{{ f }}" required>
-                </div>
+     <form hx-post="/predict_one" hx-target="#manual-results" hx-swap="innerHTML">
+        
+                <div style="margin-bottom: 20px;">
+            <h4>Forecast Time </h4>
+            <div style="display: flex; gap: 10px; align-items: flex-end;">
+                <div>
+                    <label for="forecast_time"> Time (Will be rounded to the nearest hour)</label>
+                    <input type="datetime-local" id="forecast_time" name="forecast_time" required style="width: 220px;">
+                </div>
+                <button type="button" onclick="set_to_current_time()" style="background:#18a488; font-weight: normal; padding: 8px 12px;">Use Current Time</button>
+            </div>
+            <p class="muted" style="margin-top: 8px; font-size: 0.8em;">
+                Input time is rounded: &lt;30 min to Floor hour. &ge;30 min to Ceiling hour.
+            </p>
+        </div>
+        
+        <div class="feature-grid">
+            {% for f in features[:9] %} 
+              <div>
+                <label for="{{ f }}">{{ f }}</label>
+                <input type="number" step="any" name="{{ f }}" id="{{ f }}" required>
+              </div>
             {% endfor %}
         </div>
         
         <div style="margin-top:12px; display:flex; gap:12px; align-items:center;">
-          <button type="submit" class="circular-button" title="Predict">Predict<span class="htmx-indicator"></span></button>
-          <span class="muted">Tip: <code>POWERLAG</code> is the last hour's actual Power.</span>
+            <button type="submit" class="circular-button" title="Predict">Predict<span class="htmx-indicator"></span></button>
+            <span class="muted">Tip: <code>POWERLAG</code> is the last hour's actual Power.</span>
         </div>
-      </form>
+     </form>
+        
+        <script>
+            function set_to_current_time() {
+                const now = new Date();              
+                // Apply rounding rule:
+                // If minute >= 30, add one hour, then set minutes/seconds to zero (ceiling)
+                if (now.getMinutes() >= 30) {
+                    now.setHours(now.getHours() + 1);
+                }
+                // Set minutes, seconds, milliseconds to zero (effectively floor or ceiling)
+                now.setMinutes(0, 0, 0);
+                // Format to YYYY-MM-DDTHH:MM (required for datetime-local input)
+                const offset = now.getTimezoneOffset() * 60000;
+                const localISOTime = (new Date(now - offset)).toISOString().slice(0, 16);                
+                document.getElementById('forecast_time').value = localISOTime;
+            }
+            set_to_current_time();
+        </script>
 
-      <div id="manual-results" style="margin-top:12px;">
-        <div class="muted">No manual prediction yet.</div>
-      </div>
-    </div>
-  </div>
+      <div id="manual-results" style="margin-top:12px;">
+        <div class="muted">No manual prediction yet.</div>
+      </div>
+    </div>
 
+  
 </body></html>
 """
 
@@ -390,10 +527,40 @@ def predict_one():
     if _HIST_BUF is None or _HIST_BUF.shape != (SEQ_LEN - 1, X_DIM):
         return hx_error_box(f"History buffer not ready. Please upload a CSV first (needs at least {SEQ_LEN} valid rows).")
 
+   # Parse and Process Time Input 
+    time_str = request.form.get("forecast_time")
+    # This check will now pass because 'forecast_time' is inside the form
+    if not time_str:
+        return hx_error_box("Missing forecast time input.")
+        
+    try:
+        # Parse the input time string 
+        input_dt = pd.to_datetime(time_str)
+
+        # Apply the rounding logic: Round up if minutes >= 30, otherwise round down.
+        if input_dt.minute >= 30:
+            rounded_dt = input_dt.ceil(freq='H')
+        else:
+            rounded_dt = input_dt.floor(freq='H')
+            
+        # Calculate the required time features from the rounded time
+        hour_val = rounded_dt.hour
+        day_of_year = rounded_dt.dayofyear
+        
+        sin_day_val = np.sin(2 * np.pi * day_of_year / 365.25)
+        cos_day_val = np.cos(2 * np.pi * day_of_year / 365.25)
+        
+        # Create the time feature list in the order of FEATURES
+        time_features = [hour_val, sin_day_val, cos_day_val]
+        
+    except Exception as e:
+        return hx_error_box(f"Invalid time format or rounding error: {e}")
+
     # Collect manual fields in FEATURE order
+    manual_features = FEATURES[:9]
     row_vals = []
     missing = []
-    for f in FEATURES:
+    for f in manual_features:
         val = request.form.get(f, "").strip()
         if val == "":
             missing.append(f)
@@ -404,11 +571,26 @@ def predict_one():
         return hx_error_box(f"Missing fields: {missing}")
 
     try:
-        row = np.array([float(v) for v in row_vals], dtype=np.float32).reshape(1, X_DIM)
+        # Convert the 9 physical/lag values to floats
+        physical_lag_values = [float(v) for v in row_vals]
     except Exception as e:
-        return hx_error_box(f"Non-numeric input: {e}")
+        return hx_error_box(f"Non-numeric input for physical features: {e}")
+    
+    # Combine physical/lag values (9) with time features (3)
+    final_row_values = physical_lag_values + time_features
+    
+    # Final check: Must have 12 features (X_DIM)
+    if len(final_row_values) != X_DIM:
+        return hx_error_box(f"Internal error: Final input row has {len(final_row_values)} features, expected {X_DIM}.")
 
-    Xblock = np.vstack([_HIST_BUF, row])  # (SEQ_LEN, X_DIM)
+    try:
+        # CORRECTED: Use the full 12-feature list (final_row_values)
+        row = np.array(final_row_values, dtype=np.float32).reshape(1, X_DIM)
+    except Exception as e:
+        # Catch any failure during numpy array construction
+        return hx_error_box(f"Numpy array creation failed: {e}")
+
+    Xblock = np.vstack([_HIST_BUF, row])
     try:
         y_pred = run_onnx_on_sequences(Xblock[np.newaxis, ...])[0]
     except Exception as e:
@@ -419,10 +601,10 @@ def predict_one():
 
     return (f"<div class='metric-box'>"
             f"<div class='metric-value'>{y_pred:.6f}</div>"
-            f"<div class='metric-label'>Predicted Power (MW)</div>"
+            f"<div classs='metric-label'>Predicted Power (MW)</div>"
             f"</div>"
             f"<div class='muted' style='margin-top:8px;'>History window advanced. You can submit the next timestep.</div>")
-
+    
 @app.get("/download")
 def download():
     stamps = _LAST_PRED["stamps"]

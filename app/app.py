@@ -7,13 +7,11 @@ import onnxruntime as ort
 import plotly.express as px
 from sklearn.metrics import mean_absolute_error, r2_score, mean_squared_error
 
-# http://127.0.0.1:5000/ path to run locally
-# python "L:\E21\SEM07\Data Analytics\Project 02\UI for Wind Model\UI_Wind_Power_Pred.py" 
-
 # configuration
-MODEL   = Path(r"L:\E21\SEM07\Data Analytics\Project 02\UI for Wind Model\tcn_model.onnx")
-X_JSON  = Path(r"L:\E21\SEM07\Data Analytics\Project 02\UI for Wind Model\x_scaler.json")
-Y_JSON  = Path(r"L:\E21\SEM07\Data Analytics\Project 02\UI for Wind Model\y_scaler.json")
+_MODELS = Path(__file__).parent / "models"
+MODEL   = _MODELS / "tcn_model.onnx"
+X_JSON  = _MODELS / "x_scaler.json"
+Y_JSON  = _MODELS / "y_scaler.json"
 DATETIME = "Time"
 # FEATURES must match the 6 columns the X scaler and ONNX model were trained on
 FEATURES = ['temperature_2m','relativehumidity_2m','dewpoint_2m','windspeed_10m','windspeed_100m',"Power"]

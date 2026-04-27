@@ -8,7 +8,7 @@ import plotly.express as px
 from sklearn.metrics import mean_absolute_error, r2_score, mean_squared_error
 
 # Paths
-BASE_DIR      = Path(r"L:\E21\SEM07\Data Analytics\Project 02\UI for Wind Model")
+BASE_DIR      = Path(__file__).parent / "models"
 MODEL_PATH    = BASE_DIR / "tcn_model.onnx"
 X_SCALER_PATH = BASE_DIR / "x_scaler.json"
 Y_SCALER_PATH = BASE_DIR / "y_scaler.json"
@@ -70,51 +70,26 @@ def y_inverse(y_scaled: np.ndarray) -> np.ndarray:
 
 def clean_and_prepare(df: pd.DataFrame) -> pd.DataFrame:
     df.columns = df.columns.astype(str).str.strip()
-
-    # Basic time cleaning
     if DATETIME not in df.columns:
         raise ValueError(f"Missing datetime column '{DATETIME}'. Found: {list(df.columns)}")
 
     df[DATETIME] = pd.to_datetime(df[DATETIME], errors="coerce")
     df = df.dropna(subset=[DATETIME]).sort_values(DATETIME).set_index(DATETIME)
 
-    # Required base features (excluding lag – we will create that)
-    base_features = [c for c in FEATURES if c != LAGCOL]
+    if LAGCOL not in df.columns:
+        if TARGET not in df.columns:
+            raise ValueError(f"Missing '{LAGCOL}' and cannot create it: '{TARGET}' not found.")
+        df[LAGCOL] = pd.to_numeric(df[TARGET], errors="coerce").shift(1)
 
-    missing_inputs = [c for c in base_features if c not in df.columns]
-    if TARGET not in df.columns:
-        missing_inputs.append(TARGET)
+    missing = [c for c in FEATURES if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}. Found: {list(df.columns)}")
 
-    if missing_inputs:
-        raise ValueError(f"Missing required columns (before lag creation): {missing_inputs}. "
-                         f"Found: {list(df.columns)}")
-
-    # Coerce to numeric (features + target)
-    for col in base_features + [TARGET]:
+    for col in FEATURES + [TARGET]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    # Interpolate ONLY feature columns over time (NOT the target)
-    #    This fills gaps in weather / input variables.
-    df[base_features] = df[base_features].interpolate(
-        method="time",
-        limit_direction="both"
-    )
-
-    # Drop rows where target Power is missing
-    df = df.dropna(subset=[TARGET])
-
-    # Create / clean POWERLAG from cleaned target
-    #    Even if POWERLAG exists in CSV, recompute to keep it consistent.
-    df[LAGCOL] = df[TARGET].shift(1)
-
-    # Drop the first row (lag is NaN there) and any weird leftovers
-    df = df.dropna(subset=[LAGCOL])
-
-    # Final safety check – no NaNs in features + target
     df = df.dropna(subset=FEATURES + [TARGET])
-
     return df
-
 
 def make_sequences(df: pd.DataFrame):
     X = df[FEATURES].to_numpy(dtype=np.float32, copy=False)
